@@ -50,13 +50,16 @@ const REFILL_RE = /Refills to\s*\$[\d.,]+\s*in\s*(\d+)\s*days?/i
 const SETTINGS_URL = 'https://ollama.com/settings'
 const COST_REPORT_URL = 'https://ollama.com/settings/usage/report?scope=self'
 const BILLING_URL = 'https://ollama.com/settings/billing'
+// Current (2026-12) structure: the monthly credits quota lives on the dashboard
+// fragment, not on /settings (which only carries the day-to-date cost report).
+const DASHBOARD_USAGE_URL = 'https://ollama.com/dashboard/usage'
 
 // Cost report fragment: <dt>Total cost</dt><dd>$57.34</dd>.
 const TOTAL_COST_RE = /<dt[^>]*>\s*Total cost\s*<\/dt>\s*<dd[^>]*>\s*\$([\d.,]+)\s*<\/dd>/i
 // Billing page: "Current plan: Pro" and "Your subscription renews on
-// <span>November 11, 2026</span>.".
+// <span>November 11, 2026</span>." (the live page writes "Renews on …", hence /i).
 const BILLING_PLAN_RE = /Current plan:\s*(?:<[^>]+>\s*)*([A-Za-z]+)/i
-const RENEWAL_RE = /renews on\s*(?:<[^>]+>\s*)*([A-Z][a-z]+\s+\d{1,2},\s*\d{4})/
+const RENEWAL_RE = /renews on\s*(?:<[^>]+>\s*)*([A-Z][a-z]+\s+\d{1,2},\s*\d{4})/i
 
 /** Return the first capture group of the first matching pattern, or null. */
 function firstCapture(html: string, patterns: RegExp[]): string | null {
@@ -193,6 +196,56 @@ export function parseCostReport(html: string): TierUsage | null {
   return { name: `Monthly cost $${match[1].trim()}`, percentage: 0 }
 }
 
+/** Parse a dollar amount like "$1,234.56" or "64.63" into 1234.56. */
+function parseMoney(text: string): number {
+  return Number.parseFloat(text.replaceAll(',', ''))
+}
+
+// Dashboard fragment (2026-12): the quota lives in id-tagged elements and the
+// refill is plain text ("Refills to $60 on December 11, 2026.").
+const SPENT_RE = /id="dashboard-usage"[^>]*>\s*\$?([\d.,]+)/i
+const BALANCE_RE = /id="usage-credits-balance"[^>]*>\s*\$?([\d.,]+)/i
+const REFILL_DATE_RE = /Refills to\s*\$([\d.,]+)\s*on\s*([A-Z][a-z]+\s+\d{1,2},\s*\d{4})/i
+
+/**
+ * Parse the dashboard usage fragment: the monthly credits quota.
+ * The quota consumed is the ratio of what was spent to the refill amount
+ * (e.g. "Spent $64.63" against "Refills to $60" is ~108%), and the remaining
+ * balance is a second tier. Returns null when the fragment carries no quota
+ * (free or pay-as-you-go accounts), so the caller can fall back to the cost report.
+ */
+export function parseDashboardUsage(html: string): UsageResult | null {
+  const spentMatch = SPENT_RE.exec(html)
+  const refillMatch = REFILL_DATE_RE.exec(html)
+  if (!spentMatch || !refillMatch) return null
+
+  const spent = parseMoney(spentMatch[1])
+  const refillAmount = parseMoney(refillMatch[1])
+  const percentage = refillAmount > 0 ? (spent / refillAmount) * 100 : 0
+
+  const refillTime = parseMonthDate(refillMatch[2])
+  const resetDate = refillTime === null ? null : new Date(refillTime).toISOString()
+  const resetInHours =
+    refillTime === null ? null : Math.max(0, Math.round((refillTime - Date.now()) / 3600000))
+
+  const tiers: TierUsage[] = [{ name: `Spent $${spentMatch[1]} / $${refillMatch[1]}`, percentage }]
+
+  const balanceMatch = BALANCE_RE.exec(html)
+  if (balanceMatch) {
+    tiers.push({ name: `Balance $${balanceMatch[1]}`, percentage: 0 })
+  }
+
+  return {
+    status: 'ok',
+    provider: 'ollama',
+    plan: '',
+    tiers,
+    overall_percentage: Math.round(percentage * 100) / 100,
+    reset_date: resetDate,
+    reset_in_hours: resetInHours,
+  }
+}
+
 const MONTHS = [
   'january',
   'february',
@@ -320,39 +373,56 @@ export const ollamaProvider: Provider = {
   async fetchUsage(sessionCookie: string): Promise<Result> {
     const headers = buildHeaders(sessionCookie)
 
+    // Primary source (2026-12): the dashboard carries the monthly credits quota.
+    // An error here falls through to the legacy path, whose own error handling
+    // still surfaces an expired session.
+    const dashboard = await fetchPage(DASHBOARD_USAGE_URL, headers)
+    if (dashboard.kind === 'ok') {
+      const usage = parseDashboardUsage(dashboard.html)
+      if (usage) {
+        // Plan and renewal are informative: a billing failure keeps the quota data.
+        const billing = await fetchPage(BILLING_URL, headers)
+        const billingInfo = billing.kind === 'ok' ? parseBillingPage(billing.html) : null
+        return {
+          ...usage,
+          plan: billingInfo?.plan ?? usage.plan,
+          reset_date: usage.reset_date ?? billingInfo?.resetDate ?? null,
+          reset_in_hours: usage.reset_in_hours ?? billingInfo?.resetInHours ?? null,
+        }
+      }
+    }
+
+    // Fallback for accounts without monthly credits (free / pay-as-you-go).
     const settings = await fetchPage(SETTINGS_URL, headers)
     if (settings.kind === 'error') return settings.result
+
+    // Pages before 2026-11 carried the usage data inline on /settings.
+    const legacy = parseOllamaPage(settings.html)
+    if (legacy) return legacy
 
     const report = await fetchPage(COST_REPORT_URL, headers)
     if (report.kind === 'error') return report.result
 
     const costTier = parseCostReport(report.html)
-
-    if (!costTier) {
-      // Pages before 2026-11 carried the usage data inline on /settings.
-      const legacy = parseOllamaPage(settings.html)
-      if (legacy) return legacy
-
-      // Report loaded and authenticated, but no cost could be extracted.
+    if (costTier) {
+      const billing = await fetchPage(BILLING_URL, headers)
+      const billingInfo = billing.kind === 'ok' ? parseBillingPage(billing.html) : null
       return {
-        status: 'error',
-        error_code: 'parse_error',
-        message: 'Could not extract usage data. The page structure may have changed.',
+        status: 'ok',
+        provider: 'ollama',
+        plan: billingInfo?.plan ?? extractPlan(settings.html),
+        tiers: [costTier],
+        overall_percentage: 0,
+        reset_date: billingInfo?.resetDate ?? null,
+        reset_in_hours: billingInfo?.resetInHours ?? null,
       }
     }
 
-    // Plan and renewal are informative: a billing failure keeps the cost data.
-    const billing = await fetchPage(BILLING_URL, headers)
-    const billingInfo = billing.kind === 'ok' ? parseBillingPage(billing.html) : null
-
+    // Report loaded and authenticated, but no cost could be extracted.
     return {
-      status: 'ok',
-      provider: 'ollama',
-      plan: billingInfo?.plan ?? extractPlan(settings.html),
-      tiers: [costTier],
-      overall_percentage: 0,
-      reset_date: billingInfo?.resetDate ?? null,
-      reset_in_hours: billingInfo?.resetInHours ?? null,
+      status: 'error',
+      error_code: 'parse_error',
+      message: 'Could not extract usage data. The page structure may have changed.',
     }
   },
 }

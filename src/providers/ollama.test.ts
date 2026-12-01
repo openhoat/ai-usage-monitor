@@ -1,8 +1,14 @@
 import { describe, expect, test, vi } from 'vitest'
-import { parseBillingPage, parseCostReport, parseOllamaPage } from './ollama.js'
+import {
+  parseBillingPage,
+  parseCostReport,
+  parseDashboardUsage,
+  parseOllamaPage,
+} from './ollama.js'
 
 const OLLAMA_SETTINGS_URL = 'https://ollama.com/settings'
 const OLLAMA_COST_REPORT_URL = 'https://ollama.com/settings/usage/report?scope=self'
+const OLLAMA_DASHBOARD_USAGE_URL = 'https://ollama.com/dashboard/usage'
 const OLLAMA_BILLING_URL = 'https://ollama.com/settings/billing'
 
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64; rv:137.0) Gecko/20100101 Firefox/137.0'
@@ -189,6 +195,40 @@ const COST_REPORT_HTML = `<section class="pt-8" aria-labelledby="usage-cost-titl
     <tbody aria-hidden="true"><tr><td colspan="5" class="h-36"></td></tr></tbody>
   </table>
 </section>`
+
+// Dashboard usage fragment (captured 2026-12-01): the monthly credits quota.
+// "Spent" and the balance are id-tagged; the refill is plain text.
+const DASHBOARD_USAGE_HTML = `<div id="dashboard-monthly-usage">
+  <h2 class="text-heading font-semibold text-ink">This month</h2>
+  <p class="text-sm text-muted">Since November 11</p>
+  <div class="mt-5 grid grid-cols-3 gap-4">
+    <div class="min-w-0">
+      <div class="text-sm text-muted">Spent</div>
+      <p id="dashboard-usage" class="mt-0.5 tabular-nums">$64.63</p>
+    </div>
+    <div class="min-w-0">
+      <div class="text-sm text-muted">Requests</div>
+      <p id="dashboard-requests" class="mt-0.5 tabular-nums">18,688</p>
+    </div>
+    <div id="dashboard-meter" class="min-w-0">
+      <span class="mb-3 block">Monthly credits refill in 1 week</span>
+      <span class="flex justify-between gap-4 font-medium"><span>Monthly credits</span><span class="tabular-nums">$0</span></span>
+      <span class="mt-0.5 block text-neutral-500">Refills to $60 on December 11, 2026. Unused monthly credits that are part of the subscription do not carry over.</span>
+      <span class="mt-3 flex justify-between gap-4 font-medium"><span>Added credits</span><span id="extra-usage-balance" class="tabular-nums">$0</span></span>
+      <span class="mt-3 flex justify-between gap-4 border-t border-neutral-200 pt-2 font-medium"><span>Total</span><span class="tabular-nums">$0</span></span>
+      <p id="dashboard-included" class="mt-0.5"><span id="usage-credits-balance">$0</span></p>
+    </div>
+  </div>
+</div>`
+
+// Pay-as-you-go dashboard: spent is present but there is no monthly credits
+// block, so no quota can be derived and the parser must return null.
+const DASHBOARD_NO_QUOTA_HTML = `<div id="dashboard-monthly-usage">
+  <h2>This month</h2>
+  <div class="grid">
+    <div><div>Spent</div><p id="dashboard-usage">$4.20</p></div>
+  </div>
+</div>`
 
 // Plan & billing page (captured 2026-11-11): plan and renewal live here now.
 const BILLING_HTML = `<!doctype html>
@@ -377,6 +417,46 @@ describe('parseCostReport', () => {
   })
 })
 
+describe('parseDashboardUsage', () => {
+  test('should read spent, quota percentage and balance from the dashboard', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-01T00:00:00Z'))
+    try {
+      const result = parseDashboardUsage(DASHBOARD_USAGE_HTML)
+
+      expect(result).not.toBeNull()
+      expect(result?.status).toBe('ok')
+      expect(result?.provider).toBe('ollama')
+
+      // Spent $64.63 against "Refills to $60" -> ~108% of the quota.
+      const spent = result?.tiers.find(t => t.name === 'Spent $64.63 / $60')
+      expect(spent).toBeDefined()
+      expect(spent?.percentage).toBeCloseTo(107.7, 0)
+
+      // Remaining credits: $0.
+      const balance = result?.tiers.find(t => t.name === 'Balance $0')
+      expect(balance).toBeDefined()
+      expect(balance?.percentage).toBe(0)
+
+      expect(result?.overall_percentage).toBeCloseTo(107.72, 1)
+
+      // Refill date: "December 11, 2026" -> ISO date + hours until refill.
+      expect(result?.reset_date).toBe('2026-12-11T00:00:00.000Z')
+      expect(result?.reset_in_hours).toBe(240)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('should return null when the dashboard carries no monthly credits block', () => {
+    expect(parseDashboardUsage(DASHBOARD_NO_QUOTA_HTML)).toBeNull()
+  })
+
+  test('should return null for the WorkOS login page', () => {
+    expect(parseDashboardUsage(LOGIN_PAGE_HTML)).toBeNull()
+  })
+})
+
 describe('parseBillingPage', () => {
   test('should read the plan and the renewal date', () => {
     vi.useFakeTimers()
@@ -389,6 +469,16 @@ describe('parseBillingPage', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  // Regression: the live page writes "Renews on …" (capital R), which the
+  // case-sensitive pattern used to miss, leaving the reset date null.
+  test('should match the live "Renews on" wording', () => {
+    const html = `<h2 id="billing-plan-title">Current plan: Pro</h2><p class="text-sm text-muted">Renews on December 11, 2026</p>`
+    const info = parseBillingPage(html)
+    expect(info.plan).toBe('pro')
+    expect(info.resetDate).toBe('2026-12-11T00:00:00.000Z')
+    expect(info.resetInHours).not.toBeNull()
   })
 
   test('should report no plan and no reset for a free account', () => {
@@ -416,6 +506,28 @@ describe('ollama scraper (real connection)', () => {
       console.log('Settings page length:', html?.length || 0)
       expect(html).not.toBeNull()
       expect(html).toContain('Usage')
+    })
+
+    test('should scrape the dashboard quota from real pages', async () => {
+      const dashboard = await fetchPage(OLLAMA_DASHBOARD_USAGE_URL, cookieHeader!)
+      const billing = await fetchPage(OLLAMA_BILLING_URL, cookieHeader!)
+      expect(dashboard).not.toBeNull()
+
+      const usage = parseDashboardUsage(dashboard!)
+      const billingInfo = billing ? parseBillingPage(billing) : null
+
+      console.log('\n=== Ollama Usage Data ===')
+      console.log('Plan:', billingInfo?.plan ?? 'unknown')
+      console.log(
+        'Tiers:',
+        usage?.tiers.map(t => `${t.name} (${Math.round(t.percentage)}%)`).join(', ')
+      )
+      console.log('Reset at:', usage?.reset_date ?? billingInfo?.resetDate ?? 'none')
+      console.log('=========================\n')
+
+      // A Pro account has a monthly credits quota on the dashboard.
+      expect(usage).not.toBeNull()
+      expect(usage?.tiers.length).toBeGreaterThan(0)
     })
 
     test('should scrape the cost report and the billing plan from real pages', async () => {
