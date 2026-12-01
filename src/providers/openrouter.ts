@@ -80,11 +80,17 @@ export function budgetTier(budget: OpenRouterBudget): TierUsage {
   }
 }
 
-/** Build the balance tier, or null when the account still holds credits. */
+/**
+ * Build the balance tier from the account credits.
+ *
+ * The balance is shown whether it is positive or negative: the remaining
+ * credit is what decides whether a paid request can go through, so it is read
+ * at a glance instead of appearing only once the account is dry.
+ */
 export function balanceTier(credits: OpenRouterCredits | null): TierUsage | null {
   if (!credits) return null
   const balance = credits.total_credits - credits.total_usage
-  if (!Number.isFinite(balance) || balance > 0) return null
+  if (!Number.isFinite(balance)) return null
   return { name: `Balance ${formatUsd(balance)}`, percentage: 0 }
 }
 

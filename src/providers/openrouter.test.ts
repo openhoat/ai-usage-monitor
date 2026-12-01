@@ -90,8 +90,8 @@ describe('openrouterProvider', () => {
     if (result.status === 'ok') {
       expect(result.provider).toBe('openrouter')
       expect(result.plan).toBe('api')
-      expect(result.tiers[0].name).toBe('Monthly ($12.50/$100.00)')
-      expect(result.tiers[0].percentage).toBe(12.5)
+      expect(result.tiers[1].name).toBe('Monthly ($12.50/$100.00)')
+      expect(result.tiers[1].percentage).toBe(12.5)
       expect(result.overall_percentage).toBe(12.5)
     }
   })
@@ -103,8 +103,11 @@ describe('openrouterProvider', () => {
 
     expect(result.status).toBe('ok')
     if (result.status === 'ok') {
-      expect(result.tiers.map(tier => tier.name)).toEqual(['Daily $0.0008/$20.00'])
-      expect(result.tiers[0].percentage).toBe(0)
+      expect(result.tiers.map(tier => tier.name)).toEqual([
+        'Balance $125.00',
+        'Daily $0.0008/$20.00',
+      ])
+      expect(result.tiers[1].percentage).toBe(0)
       expect(result.reset_date).toBe('2026-12-02T00:00:00.000Z')
       expect(result.reset_in_hours).toBeTypeOf('number')
     }
@@ -123,14 +126,14 @@ describe('openrouterProvider', () => {
     }
   })
 
-  test('should hide the balance while the account still holds credits', async () => {
+  test('should show the balance while the account still holds credits', async () => {
     mockApi(BUDGET_KEY, { data: { total_credits: 225, total_usage: 224 } })
 
     const result = await openrouterProvider.fetchUsage('sk-or-v1-test')
 
     expect(result.status).toBe('ok')
     if (result.status === 'ok') {
-      expect(result.tiers.map(tier => tier.name)).toEqual(['Daily $0.0008/$20.00'])
+      expect(result.tiers.map(tier => tier.name)).toEqual(['Balance $1.00', 'Daily $0.0008/$20.00'])
     }
   })
 
@@ -151,13 +154,15 @@ describe('openrouterProvider', () => {
     const noBudget = {
       data: { ...sampleKey.data, limit: null, limit_remaining: null, usage_monthly: 0.000752666 },
     }
-    mockApi(noBudget)
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse(noBudget))
+      .mockResolvedValueOnce(jsonResponse({ error: 'boom' }, 500))
 
     const result = await openrouterProvider.fetchUsage('sk-or-v1-test')
 
     expect(result.status).toBe('ok')
     if (result.status === 'ok') {
-      expect(result.tiers[0].name).toBe('Monthly Spend ($0.0008)')
+      expect(result.tiers.map(tier => tier.name)).toEqual(['Monthly Spend ($0.0008)'])
       expect(result.tiers[0].percentage).toBe(0)
       expect(result.overall_percentage).toBe(0)
       expect(result.reset_date).toBeNull()
@@ -178,8 +183,11 @@ describe('openrouterProvider', () => {
 
     expect(result.status).toBe('ok')
     if (result.status === 'ok') {
-      expect(result.tiers.map(tier => tier.name)).toEqual(['Monthly Spend ($0.0008)'])
-      expect(result.tiers[0].percentage).toBe(0)
+      expect(result.tiers.map(tier => tier.name)).toEqual([
+        'Balance $125.00',
+        'Monthly Spend ($0.0008)',
+      ])
+      expect(result.tiers[1].percentage).toBe(0)
       expect(result.reset_date).toBeNull()
     }
   })
