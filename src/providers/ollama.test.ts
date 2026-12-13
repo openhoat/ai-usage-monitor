@@ -230,6 +230,31 @@ const DASHBOARD_NO_QUOTA_HTML = `<div id="dashboard-monthly-usage">
   </div>
 </div>`
 
+// Captured 2026-12-13: a spend under one cent renders as the escaped
+// "&lt;$0.01" ("<$0.01"), which used to defeat the amount patterns and turn a
+// healthy session into a parse_error.
+const DASHBOARD_SUBCENT_HTML = `<div id="dashboard-monthly-usage">
+  <h2>This month</h2>
+  <div class="grid">
+    <div class="min-w-0">
+      <div class="text-sm text-muted">Total cost</div>
+      <p id="dashboard-usage" class="mt-0.5">&lt;$0.01</p>
+    </div>
+    <div id="dashboard-meter" class="min-w-0">
+      <span class="mt-0.5 block text-neutral-500">Refills to $60 on January 11, 2027.</span>
+      <p id="dashboard-included" class="mt-0.5"><span id="usage-credits-balance">$60</span></p>
+    </div>
+  </div>
+</div>`
+
+// Cost report of the same day: the only datum is the escaped sub-cent total.
+const COST_REPORT_SUBCENT_HTML = `<dl class="grid grid-cols-2">
+  <div class="min-w-0">
+    <dt class="text-ui text-muted">Total cost</dt>
+    <dd class="mt-1 text-stat font-semibold">&lt;$0.01</dd>
+  </div>
+</dl>`
+
 // Plan & billing page (captured 2026-11-11): plan and renewal live here now.
 const BILLING_HTML = `<!doctype html>
 <html class="h-full overflow-y-scroll">
@@ -415,6 +440,11 @@ describe('parseCostReport', () => {
   test('should return null when the report carries no total cost', () => {
     expect(parseCostReport('<section><dl></dl></section>')).toBeNull()
   })
+
+  test('should read an escaped sub-cent total cost as less than a cent', () => {
+    const tier = parseCostReport(COST_REPORT_SUBCENT_HTML)
+    expect(tier).toEqual({ name: 'Monthly cost <$0.01', percentage: 0 })
+  })
 })
 
 describe('parseDashboardUsage', () => {
@@ -450,6 +480,28 @@ describe('parseDashboardUsage', () => {
 
   test('should return null when the dashboard carries no monthly credits block', () => {
     expect(parseDashboardUsage(DASHBOARD_NO_QUOTA_HTML)).toBeNull()
+  })
+
+  test('should read an escaped sub-cent spend without losing the quota', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'))
+    try {
+      const result = parseDashboardUsage(DASHBOARD_SUBCENT_HTML)
+
+      expect(result).not.toBeNull()
+      const spent = result?.tiers.find(t => t.name === 'Spent <$0.01 / $60')
+      expect(spent).toBeDefined()
+      expect(spent?.percentage).toBeCloseTo(0.017, 2)
+
+      const balance = result?.tiers.find(t => t.name === 'Balance $60')
+      expect(balance).toBeDefined()
+
+      // Refill moved to January 11, 2027: ~29 days away.
+      expect(result?.reset_date).toBe('2027-01-11T00:00:00.000Z')
+      expect(result?.reset_in_hours).toBe(696)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   test('should return null for the WorkOS login page', () => {

@@ -54,8 +54,27 @@ const BILLING_URL = 'https://ollama.com/settings/billing'
 // fragment, not on /settings (which only carries the day-to-date cost report).
 const DASHBOARD_USAGE_URL = 'https://ollama.com/dashboard/usage'
 
-// Cost report fragment: <dt>Total cost</dt><dd>$57.34</dd>.
-const TOTAL_COST_RE = /<dt[^>]*>\s*Total cost\s*<\/dt>\s*<dd[^>]*>\s*\$([\d.,]+)\s*<\/dd>/i
+// Cost report fragment: <dt>Total cost</dt><dd>$57.34</dd>. Since 2026-12 a
+// sub-cent spend renders as "&lt;$0.01" (escaped "<$0.01"), hence the optional
+// less-than sign after unescaping.
+const TOTAL_COST_RE = /<dt[^>]*>\s*Total cost\s*<\/dt>\s*<dd[^>]*>\s*(<)?\s*\$([\d.,]+)\s*<\/dd>/i
+
+/**
+ * Decode the HTML entities that carry meaning in amounts.
+ *
+ * Ollama escapes the "less than" marker of a sub-cent spend ("&lt;$0.01"),
+ * which no amount pattern accepts. `&amp;` is decoded last so a doubly escaped
+ * entity is not turned into a real one.
+ */
+export function unescapeAmounts(html: string): string {
+  return html
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&#39;', "'")
+    .replaceAll('&nbsp;', ' ')
+    .replaceAll('&amp;', '&')
+}
 // Billing page: "Current plan: Pro" and "Your subscription renews on
 // <span>November 11, 2026</span>." (the live page writes "Renews on …", hence /i).
 const BILLING_PLAN_RE = /Current plan:\s*(?:<[^>]+>\s*)*([A-Za-z]+)/i
@@ -191,9 +210,10 @@ export function parseOllamaPage(html: string): UsageResult | null {
  * (the account is a subscription billed outside the included usage).
  */
 export function parseCostReport(html: string): TierUsage | null {
-  const match = TOTAL_COST_RE.exec(html)
+  const match = TOTAL_COST_RE.exec(unescapeAmounts(html))
   if (!match) return null
-  return { name: `Monthly cost $${match[1].trim()}`, percentage: 0 }
+  const lessThan = match[1] ?? ''
+  return { name: `Monthly cost ${lessThan}$${match[2].trim()}`, percentage: 0 }
 }
 
 /** Parse a dollar amount like "$1,234.56" or "64.63" into 1234.56. */
@@ -203,8 +223,8 @@ function parseMoney(text: string): number {
 
 // Dashboard fragment (2026-12): the quota lives in id-tagged elements and the
 // refill is plain text ("Refills to $60 on December 11, 2026.").
-const SPENT_RE = /id="dashboard-usage"[^>]*>\s*\$?([\d.,]+)/i
-const BALANCE_RE = /id="usage-credits-balance"[^>]*>\s*\$?([\d.,]+)/i
+const SPENT_RE = /id="dashboard-usage"[^>]*>\s*(<)?\s*\$?([\d.,]+)/i
+const BALANCE_RE = /id="usage-credits-balance"[^>]*>\s*(<)?\s*\$?([\d.,]+)/i
 const REFILL_DATE_RE = /Refills to\s*\$([\d.,]+)\s*on\s*([A-Z][a-z]+\s+\d{1,2},\s*\d{4})/i
 
 /**
@@ -215,11 +235,12 @@ const REFILL_DATE_RE = /Refills to\s*\$([\d.,]+)\s*on\s*([A-Z][a-z]+\s+\d{1,2},\
  * (free or pay-as-you-go accounts), so the caller can fall back to the cost report.
  */
 export function parseDashboardUsage(html: string): UsageResult | null {
-  const spentMatch = SPENT_RE.exec(html)
-  const refillMatch = REFILL_DATE_RE.exec(html)
+  const text = unescapeAmounts(html)
+  const spentMatch = SPENT_RE.exec(text)
+  const refillMatch = REFILL_DATE_RE.exec(text)
   if (!spentMatch || !refillMatch) return null
 
-  const spent = parseMoney(spentMatch[1])
+  const spent = parseMoney(spentMatch[2])
   const refillAmount = parseMoney(refillMatch[1])
   const percentage = refillAmount > 0 ? (spent / refillAmount) * 100 : 0
 
@@ -228,11 +249,15 @@ export function parseDashboardUsage(html: string): UsageResult | null {
   const resetInHours =
     refillTime === null ? null : Math.max(0, Math.round((refillTime - Date.now()) / 3600000))
 
-  const tiers: TierUsage[] = [{ name: `Spent $${spentMatch[1]} / $${refillMatch[1]}`, percentage }]
+  const spentLabel = `${spentMatch[1] ?? ''}$${spentMatch[2]}`
+  const tiers: TierUsage[] = [{ name: `Spent ${spentLabel} / $${refillMatch[1]}`, percentage }]
 
-  const balanceMatch = BALANCE_RE.exec(html)
+  const balanceMatch = BALANCE_RE.exec(text)
   if (balanceMatch) {
-    tiers.push({ name: `Balance $${balanceMatch[1]}`, percentage: 0 })
+    tiers.push({
+      name: `Balance ${balanceMatch[1] ?? ''}$${balanceMatch[2]}`,
+      percentage: 0,
+    })
   }
 
   return {
